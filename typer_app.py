@@ -112,6 +112,7 @@ class TyperApp:
         except Exception as e:
             keyboard, focus = None, None
             self.backend_error = str(e)
+        self.keyboard = keyboard   # kept so we can tell the cursor-lock where our window is
         self.engine = TyperEngine(keyboard, focus, revise_fn=self.reviser.revise) if keyboard else None
         if self.engine:
             self.engine.update_settings(load_config())
@@ -293,11 +294,17 @@ class TyperApp:
         self.prog = ttk.Progressbar(left, mode="determinate", maximum=100)
         self.prog.grid(row=4, column=0, sticky="ew", padx=18, pady=(2, 0))
 
+        # The target line and the stats line change length once typing starts. They carry a
+        # wraplength so a long window title or a long stats string wraps to a second line
+        # instead of forcing the whole Typer window wider (which was the "elongates while
+        # typing" bug). The title is also trimmed in _render as a first line of defence.
         self.target_var = tk.StringVar(value="Click into your document first")
-        ttk.Label(left, textvariable=self.target_var, style="CardMuted.TLabel").grid(
+        ttk.Label(left, textvariable=self.target_var, style="CardMuted.TLabel",
+                  wraplength=430, justify="left").grid(
             row=5, column=0, sticky="w", padx=18, pady=(12, 0))
         self.stats_var = tk.StringVar(value="")
-        ttk.Label(left, textvariable=self.stats_var, style="Stat.TLabel").grid(
+        ttk.Label(left, textvariable=self.stats_var, style="Stat.TLabel",
+                  wraplength=430, justify="left").grid(
             row=6, column=0, sticky="w", padx=18, pady=(4, 0))
         self.msg_var = tk.StringVar(value="Click into your document, then press Start.")
         self.msg_lbl = ttk.Label(left, textvariable=self.msg_var, style="CardMuted.TLabel", wraplength=420, justify="left")
@@ -850,7 +857,30 @@ class TyperApp:
             self._render(st)
         except Exception:
             pass
+        self._update_lock_region()
         self.root.after(150, self._poll)
+
+    def _update_lock_region(self):
+        """Keep the cursor-lock told where our window is, so clicks on Typer's own buttons
+        are allowed while the target is guarded. When the window is hidden or minimised we
+        send None, which makes the lock pass everything through (never a trapped mouse)."""
+        fn = getattr(self.keyboard, "set_mouse_lock_region", None)
+        if fn is None:
+            return
+        rect = None
+        try:
+            if self.root.state() == "normal" and self.root.winfo_viewable():
+                x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
+                w, h = self.root.winfo_width(), self.root.winfo_height()
+                if w > 1 and h > 1:
+                    # pad to cover the native title bar and window borders around the client
+                    rect = (x - 10, y - 48, x + w + 10, y + h + 10)
+        except Exception:
+            rect = None
+        try:
+            fn(rect)
+        except Exception:
+            pass
 
     def _render(self, s):
         labels = {"idle": ("Idle", MUTED), "countdown": ("Starting", WARN), "typing": ("Typing", ACCENT),
@@ -881,6 +911,8 @@ class TyperApp:
                                            WARN if s["state"] == "paused" or "skipped" in (s.get("message") or "").lower()
                                            else MUTED))
         tt = s.get("target_title") or ""
+        if len(tt) > 64:                      # keep a very long window title from dominating
+            tt = tt[:63].rstrip() + "…"
         if active and tt:
             self.target_var.set(f"Typing into  {tt}")
         elif tt:

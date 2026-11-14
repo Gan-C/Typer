@@ -76,6 +76,10 @@ class PynputKeyboard:
         # macOS/Linux (the feature simply has no effect there).
         return
 
+    def set_mouse_lock_region(self, rect) -> None:
+        # No mouse lock off Windows, so there is no region to track.
+        return
+
     def read_document(self) -> str:
         """Select-all + copy, then read the clipboard (best effort; '' on failure)."""
         from pynput.keyboard import Key
@@ -226,6 +230,15 @@ class _FocusBase:
                 return False, "Paused: Typer's own window is in front."
             return False, f'Paused: focus moved to "{title}".'
         return True, ""
+
+    def self_is_foreground(self) -> bool:
+        # The locked-cursor "ignore clicks on Typer" path is Windows-only; report False so
+        # the engine keeps its normal pause-on-focus-loss behaviour here.
+        try:
+            cur = self._active()
+            return bool(cur and self._is_self(cur[1]))
+        except Exception:
+            return False
 
     def set_hotkey_handler(self, fn):
         self._hotkeys.set_handler(fn)

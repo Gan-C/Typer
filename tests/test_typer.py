@@ -465,6 +465,64 @@ def test_countdown_aborts_when_typer_itself_is_in_front():
     assert kb.doc.text == ""
 
 
+def test_locked_cursor_shrugs_off_a_click_on_typers_own_window():
+    """With the cursor locked, Typer's own window coming to the front (a tap on it, or a
+    button click) must NOT pause the run: the engine bounces focus back to the target and
+    keeps typing to the end."""
+    focus = NullFocus()
+    eng, kb, clock = make_engine(seed=9, real_scale=0.002, focus=focus, lock_cursor=True)
+    eng.start((SAMPLE + " ") * 2)
+    while eng.progress < 25:
+        time.sleep(0.002)
+    # the user touches Typer's window: it's foreground (self_front) and focus.check fails.
+    # set self_front FIRST so a guard tick in between can't see a bare focus loss.
+    focus.self_front = True
+    focus.ok = False
+    time.sleep(0.2)                       # several focus-guard ticks
+    assert eng.state in ("typing", "revising", "fixing"), f"should keep typing, got {eng.state}"
+    eng.join(20)
+    assert eng.state == "done"
+    assert kb.doc.text == (SAMPLE + " ") * 2
+
+
+def test_toggling_lock_cursor_midrun_applies_at_once():
+    """Flipping 'lock cursor' while typing must reach the mouse lock immediately, not wait
+    for the next state change -- otherwise the lock and the focus-guard disagree."""
+    eng, kb, clock = make_engine(seed=3, real_scale=0.002, lock_cursor=True)
+    eng.start((SAMPLE + " ") * 2)
+    while eng.state != "typing":
+        time.sleep(0.002)
+    time.sleep(0.02)
+    locks = lambda: [v for (_, k, v) in kb.events if k == "mouselock"]
+    assert locks()[-1] is True, "a locked run should have engaged the lock"
+    eng.update_settings({**eng.settings, "lock_cursor": False})   # off mid-run
+    assert locks()[-1] is False, f"turning the lock off must release it now: {locks()}"
+    eng.update_settings({**eng.settings, "lock_cursor": True})    # back on
+    assert locks()[-1] is True
+    eng.stop()
+    eng.join(10)
+
+
+def test_unlocked_cursor_still_pauses_when_typer_window_takes_focus():
+    """Without the lock the old protective behaviour stands: Typer's window taking focus
+    pauses the run (and it auto-resumes once the target is back)."""
+    focus = NullFocus()
+    eng, kb, clock = make_engine(seed=9, real_scale=0.002, focus=focus, lock_cursor=False)
+    eng.start((SAMPLE + " ") * 2)
+    while eng.progress < 25:
+        time.sleep(0.002)
+    focus.self_front = True
+    focus.ok = False
+    deadline = time.time() + 5
+    while eng.state != "paused" and time.time() < deadline:
+        time.sleep(0.002)
+    assert eng.state == "paused"
+    focus.ok = True                       # target back in front -> auto-resume
+    eng.join(20)
+    assert eng.state == "done"
+    assert kb.doc.text == (SAMPLE + " ") * 2
+
+
 # --------------------------------------------------------------------------- revise while typing
 
 def test_revision_episode_types_part_of_model_answer_then_deletes_it():

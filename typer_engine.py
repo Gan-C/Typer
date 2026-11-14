@@ -283,6 +283,9 @@ class FakeKeyboard:
     def set_mouse_lock(self, on: bool) -> None:
         self.events.append((self.clock.now(), "mouselock", bool(on)))
 
+    def set_mouse_lock_region(self, rect) -> None:
+        self.events.append((self.clock.now(), "mouseregion", tuple(rect) if rect else None))
+
     def read_document(self) -> str:
         # models Ctrl+A + Ctrl+C: the whole document is what gets "copied"
         self.events.append((self.clock.now(), "readdoc", ""))
@@ -304,6 +307,7 @@ class NullFocus:
     def __init__(self):
         self.ok = True
         self.reason = "Paused: focus left the target window."
+        self.self_front = False          # is Typer's own window the foreground?
 
     def foreground(self):
         return None
@@ -315,10 +319,16 @@ class NullFocus:
         return ("doc", "document")
 
     def activate(self, target) -> bool:
+        # regaining the target clears a focus problem (used by the refocus-on-self path)
+        self.ok = True
+        self.self_front = False
         return True
 
     def check(self, target, exclude=None):
         return (True, "") if self.ok else (False, self.reason)
+
+    def self_is_foreground(self) -> bool:
+        return self.self_front
 
     def target_title(self) -> str:
         return "document"
@@ -385,6 +395,14 @@ class TyperEngine:
 
     def update_settings(self, incoming: dict) -> dict:
         self.settings = sanitize_settings(incoming, self.settings)
+        # Re-apply the mouse lock to the CURRENT state so toggling "lock cursor" mid-run
+        # takes effect at once, instead of only at the next state change (which would leave
+        # the lock and the focus-guard disagreeing about whether the cursor is locked).
+        # Pass the fully-resolved desired state (typing AND lock_cursor) so turning the
+        # setting OFF actually releases the lock -- _mouse_lock(True) alone only ever gates
+        # the lock on, it never releases it.
+        want = (self.state in self._TYPING_STATES) and bool(self.settings.get("lock_cursor"))
+        self._mouse_lock(want)
         return self.settings
 
     def start(self, text: str, settings: dict | None = None, fmt: dict | None = None):
@@ -648,10 +666,21 @@ class TyperEngine:
             return
         self._last_focus_check = t
         ok, reason = self.focus.check(self._target, self._self_hwnd)
-        if not ok:
-            self._paused_by_focus = True   # resume on our own once focus returns
-            self._running.clear()
-            self._set_state("paused", reason)
+        if ok:
+            return
+        # With the cursor locked, Typer's OWN window is treated as harmless: a tap on it,
+        # or a click on one of its buttons, brought it to the front -- so just bounce focus
+        # back to the target and keep typing instead of pausing with a "wrong window"
+        # message. (The Start/Pause/Stop/Fold buttons and the qqq/www triggers still act;
+        # only the typing destination is guarded.) Any OTHER window still pauses the run.
+        # self_is_foreground() is implemented by every focus backend and swallows its own
+        # errors; the getattr default just keeps a stray custom backend from crashing here.
+        if self.settings.get("lock_cursor") and getattr(self.focus, "self_is_foreground", lambda: False)():
+            self.focus.activate(self._target)
+            return
+        self._paused_by_focus = True       # resume on our own once focus returns
+        self._running.clear()
+        self._set_state("paused", reason)
 
     def _acct_flush(self) -> None:
         if self._acct_mark is not None:
@@ -1207,12 +1236,21 @@ if sys.platform == "win32":
         finally:
             user32.CloseClipboard()
 
+    class MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD),
+                    ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ULONG_PTR)]
+
     class _MouseLock:
-        """Swallows physical mouse clicks (and the wheel) while active, via a low-level
-        mouse hook on its own message-pump thread. The keyboard is untouched, so F8/F9
-        and Ctrl+Alt+Del keep working, and engine keystrokes (SendInput) are unaffected.
-        Low-level hooks fail OPEN: if anything goes wrong the worst case is that clicks
-        are not blocked, never that the mouse stays stuck."""
+        """Swallows physical mouse clicks (and the wheel) on the TARGET window while active,
+        via a low-level mouse hook on its own message-pump thread. Clicks that land inside
+        Typer's own window are let through, so its Start/Pause/Stop/Fold buttons still work
+        while the lock is on; everything else (the document being typed into) is guarded.
+        The keyboard is untouched, so F8/F9, the qqq/www triggers and Ctrl+Alt+Del keep
+        working, and engine keystrokes (SendInput) are unaffected.
+
+        Low-level hooks fail OPEN: if anything goes wrong -- including no window rectangle
+        yet -- clicks are passed through, never swallowed, so the mouse can never get stuck."""
 
         def __init__(self):
             self._on = False
@@ -1220,6 +1258,13 @@ if sys.platform == "win32":
             self._tid = 0
             self._proc = None      # keep the CFUNCTYPE alive while hooked
             self._lock = threading.Lock()
+            self._allow = None     # (left, top, right, bottom) of Typer's window, or None
+
+        def set_region(self, rect) -> None:
+            """The screen rectangle of Typer's own window: clicks inside it are allowed,
+            clicks outside are swallowed. None means 'unknown' -> allow everything (so the
+            user is never trapped with a dead mouse)."""
+            self._allow = tuple(rect) if rect else None
 
         def set(self, on: bool) -> None:
             with self._lock:
@@ -1238,7 +1283,17 @@ if sys.platform == "win32":
         def _run(self) -> None:
             def proc(nCode, wParam, lParam):
                 if nCode == HC_ACTION and self._on and int(wParam) in _BLOCK_MOUSE:
-                    return 1   # swallow the click / wheel
+                    allow = self._allow
+                    if allow is None:
+                        return user32.CallNextHookEx(None, nCode, wParam, lParam)  # unknown -> don't trap
+                    try:
+                        ms = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        x, y = ms.pt.x, ms.pt.y
+                        if allow[0] <= x < allow[2] and allow[1] <= y < allow[3]:
+                            return user32.CallNextHookEx(None, nCode, wParam, lParam)  # inside Typer -> allow
+                    except Exception:
+                        return user32.CallNextHookEx(None, nCode, wParam, lParam)      # on doubt -> allow
+                    return 1   # outside Typer (the target) -> swallow the click / wheel
                 return user32.CallNextHookEx(None, nCode, wParam, lParam)
             self._proc = HOOKPROC(proc)
             try:
@@ -1391,6 +1446,7 @@ if sys.platform == "win32":
         def __init__(self, rng: random.Random | None = None):
             self.rng = rng or random.Random()
             self._mouselock = None
+            self._lock_region = None   # Typer's window rectangle, fed by the GUI
 
         @staticmethod
         def _ki(vk: int, scan: int, flags: int) -> "INPUT":
@@ -1459,7 +1515,15 @@ if sys.platform == "win32":
                 if not on:
                     return
                 self._mouselock = _MouseLock()
+                self._mouselock.set_region(self._lock_region)
             self._mouselock.set(bool(on))
+
+        def set_mouse_lock_region(self, rect) -> None:
+            """Tell the lock where Typer's own window is (clicks inside it stay allowed).
+            The GUI refreshes this as the window moves, folds, or is minimised."""
+            self._lock_region = rect
+            if self._mouselock is not None:
+                self._mouselock.set_region(rect)
 
         def read_document(self) -> str:
             """Select all (Ctrl+A), copy (Ctrl+C), and return the target's text."""
@@ -1533,6 +1597,15 @@ if sys.platform == "win32":
 
         def foreground(self):
             return user32.GetForegroundWindow()
+
+        def self_is_foreground(self) -> bool:
+            """True when Typer's own window is the foreground window (title match only, so
+            the desktop/shell doesn't count). Used to let a locked run shrug off a click on
+            Typer itself instead of pausing."""
+            try:
+                return self._title(user32.GetForegroundWindow()).startswith(SELF_TITLE)
+            except Exception:
+                return False
 
         def current(self, exclude=None):
             hwnd = user32.GetForegroundWindow()

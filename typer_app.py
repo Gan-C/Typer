@@ -194,7 +194,7 @@ class TyperApp:
     def _build(self):
         self.root.title(APP_TITLE)
         self.root.configure(bg=BG)
-        self.root.minsize(880, 560)
+        self.root.minsize(680, 440)
         try:
             for base in (APP_DIR, HERE):
                 ico = os.path.join(base, "typer_icon.png")
@@ -236,17 +236,68 @@ class TyperApp:
                                       command=self._on_stop, state="disabled")
         self.banner_stop.pack(side="left")
 
-        # ---- body: two cards side by side
+        # ---- body: two EVEN panels side by side — text on the left, settings on the right.
+        # The right panel scrolls, so the window stays a modest size without clipping labels.
         body = ttk.Frame(self.root)
         self.body = body
-        body.pack(fill="both", expand=True, padx=20, pady=(0, 18))
-        body.columnconfigure(0, weight=3)
-        body.columnconfigure(1, weight=2)
+        body.pack(fill="both", expand=True, padx=16, pady=(0, 16))
+        body.columnconfigure(0, weight=1, uniform="pane")
+        body.columnconfigure(1, weight=1, uniform="pane")
         body.rowconfigure(0, weight=1)
         self._build_main(body)
         right = ttk.Frame(body, style="Card.TFrame")
         right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        self._build_settings(right)
+        settings_inner = self._make_scrollable(right)
+        self._build_settings(settings_inner)
+        self._bind_wheel_to_children(settings_inner)
+
+        # Open at a modest, even two-pane size. You can resize; the right pane scrolls.
+        try:
+            self.root.geometry("760x520")
+        except Exception:
+            pass
+
+    def _make_scrollable(self, parent):
+        """Wrap the settings panel in a vertical scroll area so the window can stay small:
+        you scroll the list of options instead of the window stretching tall to show them
+        all at once."""
+        parent.rowconfigure(0, weight=1)
+        parent.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(parent, bg=CARD, highlightthickness=0, bd=0)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        vsb.grid(row=0, column=1, sticky="ns")
+        canvas.configure(yscrollcommand=vsb.set)
+        inner = ttk.Frame(canvas, style="Card.TFrame")
+        win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<MouseWheel>", self._wheel_scroll)
+        self._settings_canvas = canvas
+        return inner
+
+    def _wheel_scroll(self, event):
+        c = getattr(self, "_settings_canvas", None)
+        if c is None:
+            return
+        if getattr(event, "delta", 0):
+            c.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        elif getattr(event, "num", 0) == 4:
+            c.yview_scroll(-1, "units")
+        elif getattr(event, "num", 0) == 5:
+            c.yview_scroll(1, "units")
+        return "break"
+
+    def _bind_wheel_to_children(self, widget):
+        """Let the wheel scroll the settings from anywhere over the panel, not just the bar."""
+        try:
+            widget.bind("<MouseWheel>", self._wheel_scroll)
+            widget.bind("<Button-4>", self._wheel_scroll)
+            widget.bind("<Button-5>", self._wheel_scroll)
+        except Exception:
+            pass
+        for ch in widget.winfo_children():
+            self._bind_wheel_to_children(ch)
 
     def _build_main(self, parent):
         left = ttk.Frame(parent, style="Card.TFrame")
@@ -268,17 +319,16 @@ class TyperApp:
         self.toolbar.grid(row=1, column=0, sticky="w", padx=18, pady=(0, 6))
         self._build_toolbar(self.toolbar)
 
-        self.text = tk.Text(left, wrap="word", height=12, bg=INPUT, fg=TEXT, insertbackground=ACCENT,
+        self.text = tk.Text(left, wrap="word", height=7, bg=INPUT, fg=TEXT, insertbackground=ACCENT,
                             relief="flat", font=FONT, padx=12, pady=10,
                             highlightthickness=1, highlightbackground=LINE, highlightcolor=LINE)
         self.text.grid(row=2, column=0, sticky="nsew", padx=18)
         self._init_text_tags()
+        # Start blank on every launch, and clear anything saved by a previous session.
+        # Typer must not remember the text you pasted last time (privacy).
         try:
             if os.path.isfile(LAST_TEXT_PATH):
-                with open(LAST_TEXT_PATH, encoding="utf-8") as f:
-                    saved = f.read()
-                if saved:
-                    self.text.insert("1.0", saved)
+                os.remove(LAST_TEXT_PATH)
         except Exception:
             pass
 
@@ -294,24 +344,28 @@ class TyperApp:
         self.prog = ttk.Progressbar(left, mode="determinate", maximum=100)
         self.prog.grid(row=4, column=0, sticky="ew", padx=18, pady=(2, 0))
 
-        # The target line and the stats line change length once typing starts. They carry a
-        # wraplength so a long window title or a long stats string wraps to a second line
-        # instead of forcing the whole Typer window wider (which was the "elongates while
-        # typing" bug). The title is also trimmed in _render as a first line of defence.
+        # Remaining-time estimate: before Start it estimates from the pasted text + speed;
+        # while typing it counts down the time left.
+        self.eta_var = tk.StringVar(value="")
+        ttk.Label(left, textvariable=self.eta_var, style="Value.TLabel").grid(
+            row=5, column=0, sticky="w", padx=18, pady=(10, 0))
+
+        # The target line and the stats line change length once typing starts; a wraplength
+        # keeps a long window title or stats string from forcing the window wider.
         self.target_var = tk.StringVar(value="Click into your document first")
         ttk.Label(left, textvariable=self.target_var, style="CardMuted.TLabel",
-                  wraplength=430, justify="left").grid(
-            row=5, column=0, sticky="w", padx=18, pady=(12, 0))
+                  wraplength=260, justify="left").grid(
+            row=6, column=0, sticky="w", padx=18, pady=(8, 0))
         self.stats_var = tk.StringVar(value="")
         ttk.Label(left, textvariable=self.stats_var, style="Stat.TLabel",
-                  wraplength=430, justify="left").grid(
-            row=6, column=0, sticky="w", padx=18, pady=(4, 0))
+                  wraplength=260, justify="left").grid(
+            row=7, column=0, sticky="w", padx=18, pady=(4, 0))
         self.msg_var = tk.StringVar(value="Click into your document, then press Start.")
-        self.msg_lbl = ttk.Label(left, textvariable=self.msg_var, style="CardMuted.TLabel", wraplength=420, justify="left")
-        self.msg_lbl.grid(row=7, column=0, sticky="w", padx=18, pady=(4, 0))
+        self.msg_lbl = ttk.Label(left, textvariable=self.msg_var, style="CardMuted.TLabel", wraplength=260, justify="left")
+        self.msg_lbl.grid(row=8, column=0, sticky="w", padx=18, pady=(4, 0))
         self.keys_var = tk.StringVar(value="")
         ttk.Label(left, textvariable=self.keys_var, style="CardFaint.TLabel").grid(
-            row=8, column=0, sticky="w", padx=18, pady=(8, 16))
+            row=9, column=0, sticky="w", padx=18, pady=(8, 16))
 
     # ----------------------------------------------------------------- rich text editor
     def _build_toolbar(self, bar):
@@ -452,13 +506,13 @@ class TyperApp:
                         command=self._on_change, style="Card.TCheckbutton").pack(anchor="w")
         ttk.Label(wt, text="Blocks mouse clicks on the target while typing, so an accidental tap can't "
                   "move the caret. F8/F9 still pause/stop.", style="CardFaint.TLabel",
-                  wraplength=300, justify="left").pack(anchor="w")
+                  wraplength=260, justify="left").pack(anchor="w")
         self.match_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(wt, text="Match document (revise to fit)", variable=self.match_var,
                         command=self._on_match_toggle, style="Card.TCheckbutton").pack(anchor="w", pady=(10, 0))
         ttk.Label(wt, text="Instead of typing fresh, reads what's already in the target and edits it from "
                   "the top — adding and removing text — until it matches the text on the left.",
-                  style="CardFaint.TLabel", wraplength=300, justify="left").pack(anchor="w")
+                  style="CardFaint.TLabel", wraplength=260, justify="left").pack(anchor="w")
 
         # ---- Speed
         sp = self._section(parent, "Speed")
@@ -511,7 +565,7 @@ class TyperApp:
         ttk.Scale(er, from_=0, to=10, variable=self.err_var, orient="horizontal",
                   command=lambda e: self._on_change()).pack(fill="x", pady=(8, 2))
         ttk.Label(er, text="Hits a nearby key or swaps two letters, then fixes it with Backspace.",
-                  style="CardFaint.TLabel", wraplength=300, justify="left").pack(anchor="w")
+                  style="CardFaint.TLabel", wraplength=260, justify="left").pack(anchor="w")
         self.preserve_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(er, text="Leave a few, fix them at the end", variable=self.preserve_var,
                         command=self._on_change, style="Card.TCheckbutton").pack(anchor="w", pady=(10, 0))
@@ -551,7 +605,7 @@ class TyperApp:
         ttk.Label(sc, text=("Type these anywhere — even when Typer isn't focused — to control it. "
                             "The letters erase themselves as you type them."
                             if win_ok else "Windows only — not active on this platform."),
-                  style="CardFaint.TLabel", wraplength=300, justify="left").pack(anchor="w", pady=(0, 4))
+                  style="CardFaint.TLabel", wraplength=260, justify="left").pack(anchor="w", pady=(0, 4))
         self.trig_hide_var = tk.StringVar(value="qqq")
         self.trig_pr_var = tk.StringVar(value="www")
         self.trig_start_var = tk.StringVar(value="")
@@ -571,7 +625,7 @@ class TyperApp:
             e.bind("<Return>", lambda ev: self._on_change())
             self._trig_entries.append(e)
         ttk.Label(sc, text="Leave Start / Stop blank to turn them off.",
-                  style="CardFaint.TLabel", wraplength=300, justify="left").pack(anchor="w", pady=(6, 0))
+                  style="CardFaint.TLabel", wraplength=260, justify="left").pack(anchor="w", pady=(6, 0))
         if not win_ok:
             try:
                 self.trigen_chk.config(state="disabled")
@@ -583,7 +637,7 @@ class TyperApp:
         # ---- footer
         tk.Frame(parent, bg=LINE, height=1).pack(fill="x", padx=18, pady=(16, 0))
         ttk.Label(parent, text="Everything runs on this computer. Delete and Insert are never pressed.",
-                  style="CardFaint.TLabel", wraplength=300, justify="left").pack(anchor="w", padx=18, pady=(12, 16))
+                  style="CardFaint.TLabel", wraplength=260, justify="left").pack(anchor="w", padx=18, pady=(12, 16))
 
     # ----------------------------------------------------------------- fold to banner
     def _toggle_fold(self):
@@ -617,7 +671,7 @@ class TyperApp:
             self.body.pack(fill="both", expand=True, padx=20, pady=(0, 18))
             self.fold_btn.config(text="▲")
             try:
-                self.root.minsize(880, 560)
+                self.root.minsize(680, 440)
                 if self._saved_geom:
                     self.root.geometry(self._saved_geom)
                 else:
@@ -818,11 +872,6 @@ class TyperApp:
         if not self.engine:
             return
         text = self.text.get("1.0", "end-1c")
-        try:
-            with open(LAST_TEXT_PATH, "w", encoding="utf-8") as f:
-                f.write(text)
-        except Exception:
-            pass
         self.settings = sanitize_settings(self._read_widgets())
         save_config(self.settings)
         if self.settings["revise"] and rev.model_ready(self.settings["model"]):
@@ -882,6 +931,22 @@ class TyperApp:
         except Exception:
             pass
 
+    @staticmethod
+    def _fmt_duration(seconds):
+        seconds = max(0, int(round(seconds)))
+        if seconds < 60:
+            return f"{seconds}s"
+        m, sec = divmod(seconds, 60)
+        if m < 60:
+            return f"{m}m {sec:02d}s"
+        h, m = divmod(m, 60)
+        return f"{h}h {m:02d}m"
+
+    @staticmethod
+    def _estimate_seconds(chars, wpm):
+        wpm = max(1, int(wpm or 0))
+        return chars * 60.0 / (wpm * 5)   # 5 chars per "word" (standard WPM convention)
+
     def _render(self, s):
         labels = {"idle": ("Idle", MUTED), "countdown": ("Starting", WARN), "typing": ("Typing", ACCENT),
                   "revising": ("Revising", ACCENT), "fixing": ("Fixing errors", ACCENT),
@@ -903,6 +968,20 @@ class TyperApp:
             pass
         pct = (100.0 * s["progress"] / s["total"]) if s["total"] else 0
         self.prog["value"] = pct
+        # remaining-time estimate while typing, or a pre-start estimate when idle
+        try:
+            if active and s["total"]:
+                remaining = max(0, s["total"] - s["progress"])
+                wpm = s.get("avg_wpm") or s.get("live_wpm") or self.wpm_var.get()
+                self.eta_var.set("≈ " + self._fmt_duration(self._estimate_seconds(remaining, wpm)) + " left")
+            elif s["state"] == "idle":
+                n = len(self.text.get("1.0", "end-1c"))
+                self.eta_var.set(("≈ " + self._fmt_duration(self._estimate_seconds(n, self.wpm_var.get())) + " to type this")
+                                 if n > 0 else "")
+            else:
+                self.eta_var.set("")
+        except Exception:
+            self.eta_var.set("")
         pend = f"  ·  {s['errors_pending']} left" if s.get("errors_pending") else ""
         self.stats_var.set(f"{s['progress']} / {s['total']} chars   ·   live {s['live_wpm']}   ·   "
                            f"avg {s['avg_wpm']} WPM   ·   {s['errors_made']} typos{pend}   ·   {s['revisions']} revisions")
@@ -936,11 +1015,6 @@ class TyperApp:
         if self.engine:
             self.engine.stop()
             save_config(self.settings)
-        try:
-            with open(LAST_TEXT_PATH, "w", encoding="utf-8") as f:
-                f.write(self.text.get("1.0", "end-1c"))
-        except Exception:
-            pass
         self.root.destroy()
 
 
